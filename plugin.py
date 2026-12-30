@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from LSP.plugin import ClientNotification
 from LSP.plugin import ClientRequest
 from LSP.plugin import Error
 from LSP.plugin import LspPlugin
@@ -64,6 +65,7 @@ class LspTsgoPlugin(LspPlugin):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._verbosity_hover_handler = VerbosityHoverHandler()
+        self._restart_on_added_folders = False
 
     def on_pre_send_request_async(self, request: ClientRequest, view: sublime.View | None) -> None:
         if request['method'] == 'textDocument/hover':
@@ -72,11 +74,42 @@ class LspTsgoPlugin(LspPlugin):
 
     def on_server_response_async(self, response: ServerResponse) -> None:
         if response['method'] == 'initialize':
-            self._show_typescript_version(cast('InitializeResult', response['result']))
+            result = response['result']
+            self._enable_workspace_folders(result)
+            self._show_typescript_version(result)
             return
         if response['method'] == 'textDocument/hover':
             self._verbosity_hover_handler.on_hover_response(cast('VerbosityHover | None', response['result']))
             return
+
+    def _enable_workspace_folders(self, result: InitializeResult) -> None:
+        """
+        The server finds the project of each file on its own, so one session can handle all folders of the window. It
+        doesn't advertise that, which would make LSP start a separate session for each folder.
+        """
+        workspace = result['capabilities'].setdefault('workspace', {})
+        if 'workspaceFolders' in workspace:
+            return
+        workspace['workspaceFolders'] = {'supported': True}
+        session = self.weaksession()
+        # The server only loads content mappers from the folders it was started with, and only with `runExternalCode`.
+        # It doesn't handle folder changes, so it has to be restarted for added folders. Subscribing to the changes is
+        # what makes LSP report them.
+        if session and session.config.initialization_options.get('runExternalCode'):
+            workspace['workspaceFolders']['changeNotifications'] = True
+            self._restart_on_added_folders = True
+
+    def on_pre_send_notification_async(self, notification: ClientNotification) -> None:
+        if (
+            self._restart_on_added_folders
+            and notification['method'] == 'workspace/didChangeWorkspaceFolders'
+            and notification['params']['event']['added']
+        ):
+            self._restart_session()
+
+    def _restart_session(self) -> None:
+        if (session := self.weaksession()) and (session_view := next(session.session_views_async(), None)):
+            session_view.view.run_command('lsp_restart_server', {'config_name': session.config.name})
 
     @uri_handler('verbosity')
     def handle_verbosity_uri(self, uri: DocumentUri, _: sublime.NewFileFlags) -> Promise[sublime.Sheet | None]:
